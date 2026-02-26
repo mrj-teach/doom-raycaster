@@ -1,0 +1,877 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>DOOM-ish Raycaster (Smooth Full Version)</title>
+  <style>
+    html,body{margin:0;height:100%;background:#0b0f14;overflow:hidden;}
+    #wrap{position:relative;width:100%;height:100%;}
+    canvas{width:100%;height:100%;display:block;image-rendering:pixelated;}
+    #hud{
+      position:absolute;left:10px;top:10px;right:10px;
+      display:flex;justify-content:space-between;gap:10px;pointer-events:none;
+      font-family:system-ui,Segoe UI,Arial,sans-serif;font-size:12px;color:#d7e6ff;
+      text-shadow:0 1px 2px rgba(0,0,0,.65);
+    }
+    .pill{
+      background:rgba(10,16,24,.55);
+      border:1px solid rgba(120,160,220,.25);
+      border-radius:999px;padding:6px 10px;backdrop-filter:blur(4px);
+      white-space:nowrap;
+    }
+    #center{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;}
+    #crosshair{width:16px;height:16px;position:relative;opacity:.9;
+      filter:drop-shadow(0 1px 2px rgba(0,0,0,.65));}
+    #crosshair:before,#crosshair:after{
+      content:"";position:absolute;left:50%;top:50%;
+      background:rgba(220,240,255,.95);transform:translate(-50%,-50%);
+    }
+    #crosshair:before{width:2px;height:16px;}
+    #crosshair:after{width:16px;height:2px;}
+    #flash{
+      position:absolute;inset:0;background:rgba(255,255,255,0);
+      pointer-events:none;transition:background .06s linear;mix-blend-mode:screen;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="flash"></div>
+  <div id="hud">
+    <div class="pill" id="stats">Loading…</div>
+    <div class="pill">WASD • Click mouse-look • Space/Click shoot • E interact • M minimap</div>
+  </div>
+  <div id="center"><div id="crosshair"></div></div>
+</div>
+
+<script>
+(() => {
+  // =========================================================
+  // PERFORMANCE KNOBS (tweak these first if needed)
+  // =========================================================
+  const RENDER_SCALE = 0.65;   // 0.5–0.75 (lower = faster)
+  const RAY_STEP = 2;          // 2–4 (higher = faster, chunkier)
+  const MAX_DIST = 20;
+  const SPRITE_MAX_DIST = 16;
+
+  // =========================================================
+  // Canvas
+  // =========================================================
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha:false });
+  const flash = document.getElementById('flash');
+  const stats = document.getElementById('stats');
+
+  function resize(){
+    const dpr = devicePixelRatio || 1;
+    canvas.width = Math.floor(innerWidth * dpr * RENDER_SCALE);
+    canvas.height = Math.floor(innerHeight * dpr * RENDER_SCALE);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // =========================================================
+  // Levels
+  // Tile IDs:
+  // 0 empty
+  // 1 wall
+  // 2 door (unlocked)
+  // 3 door (locked; requires keycard)
+  // 4 keycard pickup
+  // 5 exit
+  // =========================================================
+  const LEVELS = [
+    {
+      name:"Level 1: Entry",
+      map:[
+        "1111111111111111",
+        "1000000000000001",
+        "1011110111110101",
+        "1010000100000101",
+        "1010111101110101",
+        "1000100001000001",
+        "1011101111011101",
+        "1000001000000001",
+        "1011111011111101",
+        "1000000010000001",
+        "1011110110111101",
+        "1000000100000001",
+        "1011111101111101",
+        "1000000000000001",
+        "1000040000020001",
+        "1111111111111151",
+      ],
+      start:{x:3.5,y:3.5,a:0.12},
+      zombieCount:7
+    },
+    {
+      name:"Level 2: Keyed Halls",
+      map:[
+        "1111111111111111",
+        "1000000000000001",
+        "1011111111111101",
+        "1010000000000101",
+        "1010111111100101",
+        "1010100000100101",
+        "1010103330100101",
+        "1000100000100001",
+        "1010111111101101",
+        "1010000000000101",
+        "1011111111110101",
+        "1000000000000101",
+        "1011111111110101",
+        "1000000040000101",
+        "1000000000000201",
+        "1111111111111151",
+      ],
+      start:{x:2.5,y:13.5,a:-0.2},
+      zombieCount:10
+    }
+  ];
+
+  function parseMap(lines){
+    const h=lines.length,w=lines[0].length;
+    const grid=new Array(h);
+    for(let y=0;y<h;y++){
+      const row=new Uint8Array(w);
+      for(let x=0;x<w;x++) row[x]=lines[y].charCodeAt(x)-48;
+      grid[y]=row;
+    }
+    return {w,h,grid};
+  }
+
+  let levelIndex=0;
+  let world=null;
+
+  function tileAt(ix,iy){
+    if(ix<0||iy<0||ix>=world.w||iy>=world.h) return 1;
+    return world.grid[iy][ix];
+  }
+  function setTile(ix,iy,v){
+    if(ix<0||iy<0||ix>=world.w||iy>=world.h) return;
+    world.grid[iy][ix]=v;
+  }
+  function isSolidTile(t){ return t===1 || t===2 || t===3; }
+  function isSolid(x,y){ return isSolidTile(tileAt(Math.floor(x),Math.floor(y))); }
+
+  // =========================================================
+  // Player
+  // =========================================================
+  const player={
+    x:3.5,y:3.5,a:0,
+    fov:Math.PI/3,
+    speed:3.4,
+    rotSpeed:2.7,
+    hp:100,
+    hasKey:false
+  };
+
+  // =========================================================
+  // Zombies
+  // =========================================================
+  const zombies=[];
+  function makeZombie(x,y){
+    return {x,y,hp:3,alive:true,t:Math.random()*10,hit:0,frame:0};
+  }
+  function dist(ax,ay,bx,by){ return Math.hypot(ax-bx,ay-by); }
+
+  function randomSpawnCell(minDist=3.2){
+    for(let i=0;i<2500;i++){
+      const x=1+Math.random()*(world.w-2);
+      const y=1+Math.random()*(world.h-2);
+      const ix=Math.floor(x), iy=Math.floor(y);
+      if(tileAt(ix,iy)!==0) continue;
+      if(dist(x,y,player.x,player.y)<minDist) continue;
+      // avoid tight corners
+      if(isSolid(x+0.2,y)||isSolid(x-0.2,y)||isSolid(x,y+0.2)||isSolid(x,y-0.2)) continue;
+      return {x:ix+0.5,y:iy+0.5};
+    }
+    // fallback scan
+    for(let y=1;y<world.h-1;y++) for(let x=1;x<world.w-1;x++){
+      if(tileAt(x,y)===0) return {x:x+0.5,y:y+0.5};
+    }
+    return {x:2.5,y:2.5};
+  }
+
+  function validateStart(s){
+    if(tileAt(Math.floor(s.x),Math.floor(s.y))!==0){
+      const sp=randomSpawnCell(0);
+      return {x:sp.x,y:sp.y,a:s.a??0};
+    }
+    return s;
+  }
+
+  // =========================================================
+  // Input
+  // =========================================================
+  const keys=new Set();
+  let showMinimap=true;
+
+  addEventListener('keydown', (e)=>{
+    if(!e.repeat) keys.add(e.code);
+    if(e.code==='KeyM') showMinimap=!showMinimap;
+    if(e.code==='KeyE') interact();
+    if(e.code==='Space') shoot();
+  });
+  addEventListener('keyup', e=>keys.delete(e.code));
+
+  let pointerLocked=false;
+  canvas.addEventListener('click', ()=>{
+    if(!pointerLocked) canvas.requestPointerLock?.();
+    shoot();
+  });
+  document.addEventListener('pointerlockchange', ()=>{
+    pointerLocked=(document.pointerLockElement===canvas);
+  });
+  document.addEventListener('mousemove', (e)=>{
+    if(pointerLocked) player.a += e.movementX*0.0022;
+  });
+
+  function normAngle(a){
+    a%=Math.PI*2;
+    if(a<-Math.PI) a+=Math.PI*2;
+    if(a> Math.PI) a-=Math.PI*2;
+    return a;
+  }
+  function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+
+  // =========================================================
+  // Textures (OFFSCREEN CANVASES) – fast with drawImage slices
+  // =========================================================
+  const TEX=64;
+  function makeTex(draw){
+    const c=document.createElement('canvas');
+    c.width=TEX; c.height=TEX;
+    const g=c.getContext('2d');
+    draw(g);
+    return c;
+  }
+
+  const texWallA = makeTex(g=>{
+    g.fillStyle="#2a3342"; g.fillRect(0,0,TEX,TEX);
+    for(let y=0;y<TEX;y+=16){
+      for(let x=0;x<TEX;x+=16){
+        g.fillStyle=((x+y)&16)?"#3a465b":"#313b4d";
+        g.fillRect(x+1,y+1,14,14);
+      }
+    }
+    g.strokeStyle="rgba(10,16,24,0.65)";
+    for(let y=0;y<=TEX;y+=16){ g.beginPath(); g.moveTo(0,y); g.lineTo(TEX,y); g.stroke(); }
+    for(let x=0;x<=TEX;x+=16){ g.beginPath(); g.moveTo(x,0); g.lineTo(x,TEX); g.stroke(); }
+  });
+
+  const texWallB = makeTex(g=>{
+    g.fillStyle="#1f2b38"; g.fillRect(0,0,TEX,TEX);
+    g.fillStyle="#304054";
+    for(let y=0;y<TEX;y+=8){
+      const w=18+(y%16===0?6:0);
+      g.fillRect(6,y+2,w,4);
+      g.fillRect(34,y+2,w,4);
+    }
+    g.strokeStyle="rgba(200,230,255,0.08)";
+    g.strokeRect(4,4,TEX-8,TEX-8);
+    g.strokeRect(10,10,20,44);
+    g.strokeRect(34,10,20,44);
+  });
+
+  const texDoor = makeTex(g=>{
+    g.fillStyle="#2b1f14"; g.fillRect(0,0,TEX,TEX);
+    g.fillStyle="#3b2a1b"; g.fillRect(10,6,44,52);
+    g.fillStyle="rgba(255,220,140,0.22)"; g.fillRect(14,10,36,18);
+    g.fillStyle="rgba(255,220,140,0.14)"; g.fillRect(14,32,36,22);
+    g.strokeStyle="rgba(0,0,0,0.35)"; g.lineWidth=3; g.strokeRect(10,6,44,52);
+    g.fillStyle="#c9b07c"; g.beginPath(); g.arc(46,34,4,0,Math.PI*2); g.fill();
+  });
+
+  const texLockedDoor = makeTex(g=>{
+    g.fillStyle="#1b2230"; g.fillRect(0,0,TEX,TEX);
+    g.fillStyle="#2b364a"; g.fillRect(10,6,44,52);
+    g.strokeStyle="rgba(200,230,255,0.18)"; g.lineWidth=2; g.strokeRect(10,6,44,52);
+    g.fillStyle="rgba(255,220,140,0.85)"; g.fillRect(26,28,12,16);
+    g.fillStyle="rgba(20,24,30,0.75)"; g.beginPath(); g.arc(32,36,3,0,Math.PI*2); g.fill();
+  });
+
+  function textureForCell(tile, x, y){
+    if(tile===1) return ((x+y)&1)?texWallA:texWallB;
+    if(tile===2) return texDoor;
+    if(tile===3) return texLockedDoor;
+    return texWallA;
+  }
+
+  // =========================================================
+  // Sprite pre-renders (zombie frames + gun)
+  // =========================================================
+  function makeSprite(w,h,draw){
+    const c=document.createElement('canvas');
+    c.width=w; c.height=h;
+    const g=c.getContext('2d');
+    draw(g,w,h);
+    return c;
+  }
+
+  const zombieFrames = [0,1,2].map(frame => makeSprite(128,128,(g,w,h)=>{
+    g.clearRect(0,0,w,h);
+    // shadow
+    g.fillStyle="rgba(0,0,0,0.18)";
+    g.beginPath();
+    g.ellipse(w*0.5,h*0.88,w*0.22,h*0.06,0,0,Math.PI*2);
+    g.fill();
+
+    const wob = frame===1 ? 0.05 : (frame===2 ? -0.05 : 0);
+
+    // body
+    g.fillStyle="#7bd08a";
+    g.fillRect(w*0.38,h*0.42,w*0.24,h*0.38);
+
+    // head
+    g.beginPath();
+    g.ellipse(w*0.5,h*0.28,w*0.13,h*0.10,0,0,Math.PI*2);
+    g.fill();
+
+    // arms
+    g.fillStyle="#2a7d4a";
+    g.fillRect(w*0.22,h*(0.46+wob),w*0.12,h*0.26);
+    g.fillRect(w*0.66,h*(0.46-wob),w*0.12,h*0.26);
+
+    // eyes + mouth
+    g.fillStyle="#0b0f14";
+    g.beginPath();
+    g.arc(w*0.46,h*0.27,w*0.018,0,Math.PI*2);
+    g.arc(w*0.54,h*0.27,w*0.018,0,Math.PI*2);
+    g.fill();
+    g.strokeStyle="#0b0f14";
+    g.lineWidth=3;
+    g.beginPath();
+    g.moveTo(w*0.44,h*0.33);
+    g.lineTo(w*0.56,h*0.33);
+    g.stroke();
+
+    // outline
+    g.strokeStyle="rgba(0,0,0,0.28)";
+    g.lineWidth=4;
+    g.strokeRect(w*0.38,h*0.42,w*0.24,h*0.38);
+  }));
+
+  const gunSprite = makeSprite(240,170,(g,w,h)=>{
+    g.clearRect(0,0,w,h);
+    const rr=(x,y,ww,hh,r)=>{
+      r=Math.min(r,ww/2,hh/2);
+      g.beginPath();
+      g.moveTo(x+r,y);
+      g.arcTo(x+ww,y,x+ww,y+hh,r);
+      g.arcTo(x+ww,y+hh,x,y+hh,r);
+      g.arcTo(x,y+hh,x,y,r);
+      g.arcTo(x,y,x+ww,y,r);
+      g.closePath();
+    };
+
+    // shadow
+    g.fillStyle="rgba(0,0,0,0.35)";
+    rr(18,24,w-36,h-28,26); g.fill();
+
+    // body
+    g.fillStyle="rgba(30,42,58,0.96)";
+    rr(10,14,w-20,h-22,28); g.fill();
+
+    // barrel
+    g.fillStyle="rgba(15,22,32,0.95)";
+    rr(w*0.44,h*0.10,w*0.12,h*0.32,14); g.fill();
+
+    // hands
+    g.fillStyle="rgba(200,170,140,0.92)";
+    rr(w*0.16,h*0.58,w*0.22,h*0.24,18); g.fill();
+    rr(w*0.62,h*0.58,w*0.22,h*0.24,18); g.fill();
+
+    // highlights
+    g.strokeStyle="rgba(200,230,255,0.14)";
+    g.lineWidth=3;
+    rr(18,22,w-36,h-36,22); g.stroke();
+  });
+
+  const keycardIcon = makeSprite(64,40,(g,w,h)=>{
+    g.clearRect(0,0,w,h);
+    g.fillStyle="rgba(140,220,255,0.9)";
+    g.fillRect(4,6,w-8,h-12);
+    g.fillStyle="rgba(10,16,24,0.55)";
+    g.fillRect(10,12,w-20,8);
+    g.fillStyle="rgba(255,220,140,0.9)";
+    g.fillRect(w-18,12,8,8);
+    g.strokeStyle="rgba(0,0,0,0.35)";
+    g.lineWidth=3;
+    g.strokeRect(4,6,w-8,h-12);
+  });
+
+  // =========================================================
+  // Raycasting (DDA)
+  // =========================================================
+  function castRay(px,py,angle){
+    const rayDirX=Math.cos(angle);
+    const rayDirY=Math.sin(angle);
+
+    let mapX=Math.floor(px), mapY=Math.floor(py);
+
+    const deltaDistX=Math.abs(1/(rayDirX||1e-9));
+    const deltaDistY=Math.abs(1/(rayDirY||1e-9));
+
+    let stepX, stepY;
+    let sideDistX, sideDistY;
+
+    if(rayDirX<0){ stepX=-1; sideDistX=(px-mapX)*deltaDistX; }
+    else { stepX=1; sideDistX=(mapX+1.0-px)*deltaDistX; }
+
+    if(rayDirY<0){ stepY=-1; sideDistY=(py-mapY)*deltaDistY; }
+    else { stepY=1; sideDistY=(mapY+1.0-py)*deltaDistY; }
+
+    let side=0, hit=false, safety=0, hitTile=1;
+    while(!hit && safety++<4096){
+      if(sideDistX<sideDistY){ sideDistX+=deltaDistX; mapX+=stepX; side=0; }
+      else { sideDistY+=deltaDistY; mapY+=stepY; side=1; }
+
+      hitTile=tileAt(mapX,mapY);
+      if(isSolidTile(hitTile)) hit=true;
+      if(mapX<0||mapY<0||mapX>=world.w||mapY>=world.h) break;
+    }
+
+    let dist;
+    if(!hit) dist=MAX_DIST;
+    else {
+      dist = (side===0)
+        ? (mapX - px + (1 - stepX)/2) / (rayDirX || 1e-9)
+        : (mapY - py + (1 - stepY)/2) / (rayDirY || 1e-9);
+      dist=Math.max(1e-6,dist);
+    }
+
+    const hitX = px + rayDirX * dist;
+    const hitY = py + rayDirY * dist;
+
+    // texture coordinate U
+    let u = (side===0) ? (hitY - Math.floor(hitY)) : (hitX - Math.floor(hitX));
+    if(side===0 && rayDirX>0) u=1-u;
+    if(side===1 && rayDirY<0) u=1-u;
+
+    return {dist, side, u, tile:hitTile, mapX, mapY};
+  }
+
+  // =========================================================
+  // Interactions
+  // =========================================================
+  let hudMsg="", hudMsgT=0;
+  function blip(msg){ hudMsg=msg; hudMsgT=1.6; }
+
+  function interact(){
+    const fx=player.x + Math.cos(player.a)*0.65;
+    const fy=player.y + Math.sin(player.a)*0.65;
+    const ix=Math.floor(fx), iy=Math.floor(fy);
+    const t=tileAt(ix,iy);
+
+    if(t===4){
+      player.hasKey=true;
+      setTile(ix,iy,0);
+      blip("Keycard obtained!");
+      return;
+    }
+    if(t===2){
+      setTile(ix,iy,0);
+      blip("Door opened.");
+      return;
+    }
+    if(t===3){
+      if(player.hasKey){
+        setTile(ix,iy,0);
+        blip("Locked door opened.");
+      } else {
+        blip("Locked. Need a keycard.");
+      }
+      return;
+    }
+  }
+
+  function checkExit(){
+    const ix=Math.floor(player.x), iy=Math.floor(player.y);
+    if(tileAt(ix,iy)===5){
+      levelIndex=(levelIndex+1)%LEVELS.length;
+      loadLevel(levelIndex);
+      blip("Level changed!");
+    }
+  }
+
+  // =========================================================
+  // Shooting + gun recoil
+  // =========================================================
+  const gun={recoil:0, recoilVel:0, lastShot:0};
+
+  function shoot(){
+    const now=performance.now();
+    if(now-gun.lastShot<140) return;
+    gun.lastShot=now;
+
+    flash.style.background="rgba(255,255,255,0.11)";
+    setTimeout(()=>flash.style.background="rgba(255,255,255,0)",55);
+
+    gun.recoilVel -= 12;
+    gun.recoil = Math.min(1.2, gun.recoil + 0.35);
+
+    const aim=0.055;
+    let best=null;
+
+    for(const z of zombies){
+      if(!z.alive) continue;
+      const dx=z.x-player.x, dy=z.y-player.y;
+      const d=Math.hypot(dx,dy);
+      if(d>SPRITE_MAX_DIST) continue;
+
+      const ang=Math.atan2(dy,dx);
+      const rel=normAngle(ang-player.a);
+      if(Math.abs(rel)>aim) continue;
+
+      // LOS check
+      const r=castRay(player.x,player.y,ang);
+      if(r.dist+0.05>=d){
+        if(!best || d<best.d) best={z,d};
+      }
+    }
+
+    if(best){
+      best.z.hp -= 1;
+      best.z.hit = 0.18;
+      if(best.z.hp<=0) best.z.alive=false;
+    }
+  }
+
+  // =========================================================
+  // Rendering
+  // =========================================================
+  function drawMinimap(){
+    if(!showMinimap) return;
+
+    const W=canvas.width, H=canvas.height;
+    const pad=10;
+    const size=Math.min(W,H)*0.26;
+    const cell=size/world.w;
+    const ox=pad, oy=pad;
+
+    // panel
+    ctx.save();
+    ctx.globalAlpha=0.92;
+    ctx.fillStyle="rgba(10,16,24,0.65)";
+    ctx.strokeStyle="rgba(130,170,230,0.30)";
+    ctx.lineWidth=2;
+    ctx.beginPath();
+    ctx.roundRect?.(ox,oy,size+12,size+12,10);
+    if(!ctx.roundRect){
+      // fallback
+      const rr=10, x=ox, y=oy, w=size+12, h=size+12;
+      ctx.moveTo(x+rr,y);
+      ctx.arcTo(x+w,y,x+w,y+h,rr);
+      ctx.arcTo(x+w,y+h,x,y+h,rr);
+      ctx.arcTo(x,y+h,x,y,rr);
+      ctx.arcTo(x,y,x+w,y,rr);
+      ctx.closePath();
+    }
+    ctx.fill(); ctx.stroke();
+
+    const gx=ox+6, gy=oy+6;
+
+    // tiles
+    for(let y=0;y<world.h;y++){
+      for(let x=0;x<world.w;x++){
+        const t=tileAt(x,y);
+        if(t===1){
+          ctx.fillStyle="rgba(170,200,255,0.18)";
+          ctx.fillRect(gx+x*cell, gy+y*cell, cell, cell);
+        } else if(t===2||t===3){
+          ctx.fillStyle=(t===3)?"rgba(255,220,140,0.28)":"rgba(200,180,140,0.22)";
+          ctx.fillRect(gx+x*cell, gy+y*cell, cell, cell);
+        } else if(t===4){
+          ctx.fillStyle="rgba(140,220,255,0.35)";
+          ctx.fillRect(gx+x*cell, gy+y*cell, cell, cell);
+        } else if(t===5){
+          ctx.fillStyle="rgba(180,255,180,0.25)";
+          ctx.fillRect(gx+x*cell, gy+y*cell, cell, cell);
+        }
+      }
+    }
+
+    // zombies
+    for(const z of zombies){
+      if(!z.alive) continue;
+      ctx.fillStyle="rgba(130,255,170,0.85)";
+      ctx.beginPath();
+      ctx.arc(gx+z.x*cell, gy+z.y*cell, 3, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // player
+    ctx.fillStyle="rgba(255,240,140,0.95)";
+    ctx.beginPath();
+    ctx.arc(gx+player.x*cell, gy+player.y*cell, 3.5, 0, Math.PI*2);
+    ctx.fill();
+    ctx.strokeStyle="rgba(255,240,140,0.95)";
+    ctx.lineWidth=2;
+    ctx.beginPath();
+    ctx.moveTo(gx+player.x*cell, gy+player.y*cell);
+    ctx.lineTo(gx+(player.x+Math.cos(player.a))*cell, gy+(player.y+Math.sin(player.a))*cell);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function render(){
+    const W=canvas.width, H=canvas.height;
+
+    // ceiling/floor
+    ctx.fillStyle="#0e1621"; ctx.fillRect(0,0,W,H/2);
+    ctx.fillStyle="#0a0f16"; ctx.fillRect(0,H/2,W,H/2);
+
+    // depth buffer for sprites (per column strip)
+    const depth = new Float32Array(Math.ceil(W / RAY_STEP));
+
+    // walls
+    let di=0;
+    for(let x=0; x<W; x+=RAY_STEP){
+      const t=(x/W)-0.5;
+      const rayAngle=player.a + t*player.fov;
+      const r=castRay(player.x,player.y,rayAngle);
+
+      // fish-eye correction
+      const d = r.dist * Math.cos(rayAngle - player.a);
+      depth[di++] = d;
+
+      const lineH = Math.min(H, H / d);
+      const y0 = (H - lineH)/2;
+
+      // shading/fog
+      const fog = clamp(1 - d/15, 0, 1);
+      const sideShade = (r.side===1) ? 0.72 : 0.92;
+      const shade = fog * sideShade;
+
+      // texture slice
+      const tex = textureForCell(r.tile, r.mapX, r.mapY);
+      const sx = Math.floor(r.u * (TEX-1));
+
+      // draw texture slice scaled
+      ctx.globalAlpha = 1;
+      ctx.drawImage(tex, sx, 0, 1, TEX, x, y0, RAY_STEP, lineH);
+
+      // dark overlay to shade (faster than per-pixel color math)
+      ctx.fillStyle = `rgba(0,0,0,${(1-shade)*0.55})`;
+      ctx.fillRect(x, y0, RAY_STEP, lineH);
+    }
+    ctx.globalAlpha = 1;
+
+    // sprites (zombies) – depth-sorted far->near
+    const spriteList=[];
+    for(const z of zombies){
+      if(!z.alive) continue;
+      const dx=z.x-player.x, dy=z.y-player.y;
+      const d=Math.hypot(dx,dy);
+      if(d>SPRITE_MAX_DIST) continue;
+
+      const ang=Math.atan2(dy,dx);
+      const rel=normAngle(ang-player.a);
+      if(Math.abs(rel) > player.fov/2 + 0.25) continue;
+
+      // screen x
+      const sx = (0.5 + rel/player.fov) * W;
+      spriteList.push({z,d,rel,sx});
+    }
+    spriteList.sort((a,b)=>b.d-a.d);
+
+    for(const s of spriteList){
+      // simple LOS (avoid drawing through walls)
+      const rr=castRay(player.x,player.y,player.a+s.rel);
+      if(rr.dist + 0.02 < s.d) continue;
+
+      // depth occlusion check using nearest depth strip
+      const strip = clamp(Math.floor((s.sx / RAY_STEP)), 0, depth.length-1);
+      if(depth[strip] < s.d) continue;
+
+      const spriteH = (H / s.d) * 0.78;
+      const spriteW = spriteH * 0.58;
+      const x0 = s.sx - spriteW/2;
+      const y0 = (H/2) - spriteH/2;
+
+      // choose frame
+      const img = zombieFrames[s.z.frame];
+
+      // fog
+      const fog = clamp(1 - s.d/16, 0, 1);
+      ctx.globalAlpha = 0.95 * fog;
+      ctx.drawImage(img, x0, y0, spriteW, spriteH);
+      ctx.globalAlpha = 1;
+
+      // hit flash
+      if(s.z.hit > 0){
+        ctx.save();
+        ctx.globalAlpha = clamp(s.z.hit*3, 0, 0.6);
+        ctx.globalCompositeOperation = "screen";
+        ctx.fillStyle = "white";
+        ctx.fillRect(x0, y0, spriteW, spriteH);
+        ctx.restore();
+      }
+    }
+    ctx.globalAlpha=1;
+
+    // keycard pickup visuals (simple billboard sprite)
+    // (draw AFTER walls, BEFORE gun; cheap and helps you find it)
+    for(let y=0;y<world.h;y++){
+      for(let x=0;x<world.w;x++){
+        if(tileAt(x,y)!==4) continue;
+        const cx=x+0.5, cy=y+0.5;
+        const dx=cx-player.x, dy=cy-player.y;
+        const d=Math.hypot(dx,dy);
+        if(d>10) continue;
+        const ang=Math.atan2(dy,dx);
+        const rel=normAngle(ang-player.a);
+        if(Math.abs(rel)>player.fov/2+0.1) continue;
+
+        const sx=(0.5 + rel/player.fov)*W;
+        const strip = clamp(Math.floor(sx / RAY_STEP), 0, depth.length-1);
+        if(depth[strip] < d) continue;
+
+        const h2=(H/d)*0.25;
+        const w2=h2*1.6;
+        ctx.globalAlpha=0.9*clamp(1-d/12,0,1);
+        ctx.drawImage(keycardIcon, sx-w2/2, (H/2)+h2*0.6, w2, h2);
+        ctx.globalAlpha=1;
+      }
+    }
+
+    // minimap
+    drawMinimap();
+
+    // gun recoil physics
+    gun.recoilVel += gun.recoil * 18 * (1/60);
+    gun.recoilVel *= 0.82;
+    gun.recoil = Math.max(0, gun.recoil - 0.09);
+    const kick = clamp(-gun.recoilVel*0.018, -0.22, 0.22);
+
+    // draw gun
+    const gw = W*0.32;
+    const gh = gw*(gunSprite.height/gunSprite.width);
+    const gx = (W-gw)/2;
+    const gy = H - gh - (H*0.02) - kick*gh;
+    ctx.globalAlpha=0.98;
+    ctx.drawImage(gunSprite, gx, gy, gw, gh);
+    ctx.globalAlpha=1;
+
+    // HUD
+    const alive=zombies.filter(z=>z.alive).length;
+    const msg = hudMsgT>0 ? ` • ${hudMsg}` : "";
+    stats.textContent = `${LEVELS[levelIndex].name} | HP: ${Math.floor(player.hp)} | Keycard: ${player.hasKey?"YES":"NO"} | Zombies: ${alive}${msg}`;
+
+    if(player.hp<=0){
+      ctx.fillStyle="rgba(0,0,0,0.62)";
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle="rgba(230,245,255,0.95)";
+      ctx.font=`${Math.floor(26*(devicePixelRatio||1))}px system-ui,Segoe UI,Arial`;
+      ctx.textAlign="center";
+      ctx.fillText("You got overwhelmed!", W/2, H/2);
+      ctx.font=`${Math.floor(12*(devicePixelRatio||1))}px system-ui,Segoe UI,Arial`;
+      ctx.fillStyle="rgba(230,245,255,0.85)";
+      ctx.fillText("Refresh to restart.", W/2, H/2 + 22);
+    }
+  }
+
+  // =========================================================
+  // Update loop
+  // =========================================================
+  let last=performance.now();
+  function update(dt){
+    if(keys.has('ArrowLeft')) player.a -= player.rotSpeed*dt;
+    if(keys.has('ArrowRight')) player.a += player.rotSpeed*dt;
+
+    const fwd=(keys.has('KeyW')||keys.has('ArrowUp'))?1:0;
+    const back=(keys.has('KeyS')||keys.has('ArrowDown'))?1:0;
+    const left=(keys.has('KeyA'))?1:0;
+    const right=(keys.has('KeyD'))?1:0;
+
+    const mv=(fwd-back)*player.speed*dt;
+    const st=(right-left)*player.speed*dt;
+
+    const ca=Math.cos(player.a), sa=Math.sin(player.a);
+    const mx= ca*mv + Math.cos(player.a+Math.PI/2)*st;
+    const my= sa*mv + Math.sin(player.a+Math.PI/2)*st;
+
+    // collision
+    if(!isSolid(player.x+mx, player.y)) player.x+=mx;
+    if(!isSolid(player.x, player.y+my)) player.y+=my;
+
+    // zombies (simple chase)
+    for(const z of zombies){
+      if(!z.alive) continue;
+      z.t += dt;
+      z.hit = Math.max(0, z.hit - dt);
+      z.frame = Math.floor((z.t*6)%3);
+
+      const dx=player.x-z.x, dy=player.y-z.y;
+      const d=Math.hypot(dx,dy);
+
+      if(d<10){
+        const ang=Math.atan2(dy,dx);
+        const r=castRay(z.x,z.y,ang);
+        if(r.dist+0.08>=d){
+          const spd=1.45;
+          const sx=Math.cos(ang)*spd*dt;
+          const sy=Math.sin(ang)*spd*dt;
+          if(!isSolid(z.x+sx, z.y)) z.x+=sx;
+          if(!isSolid(z.x, z.y+sy)) z.y+=sy;
+
+          if(d<0.65){
+            player.hp=Math.max(0, player.hp - 22*dt);
+          }
+        }
+      }
+    }
+
+    if(hudMsgT>0) hudMsgT-=dt;
+
+    checkExit();
+  }
+
+  function loop(now){
+    const dt=Math.min(0.033,(now-last)/1000);
+    last=now;
+
+    if(player.hp>0) update(dt);
+    render();
+
+    requestAnimationFrame(loop);
+  }
+
+  // =========================================================
+  // Level loading
+  // =========================================================
+  function loadLevel(i){
+    const L=LEVELS[i];
+    world=parseMap(L.map);
+
+    player.hp=100;
+    player.hasKey=false;
+
+    const s=validateStart(L.start);
+    player.x=s.x; player.y=s.y; player.a=s.a??0;
+
+    zombies.length=0;
+    for(let k=0;k<L.zombieCount;k++){
+      const sp=randomSpawnCell(3.2);
+      // avoid overlap
+      let ok=true;
+      for(const z of zombies){
+        if(dist(sp.x,sp.y,z.x,z.y)<1.0){ ok=false; break; }
+      }
+      if(!ok){ k--; continue; }
+      zombies.push(makeZombie(sp.x,sp.y));
+    }
+    blip(L.name);
+  }
+
+  // Start
+  loadLevel(levelIndex);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
